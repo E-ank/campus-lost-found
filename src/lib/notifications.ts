@@ -8,12 +8,85 @@ export interface AppNotification {
   createdAt: string;
   createdAtIso: string;
   isRead: boolean;
-  type: 'CLAIM_SUBMITTED' | 'CLAIM_DECIDED' | 'TITIPAN_NEW' | 'HANDOVER_COMPLETED';
+  type:
+    | 'CLAIM_SUBMITTED'
+    | 'CLAIM_DECIDED'
+    | 'TITIPAN_NEW'
+    | 'HANDOVER_COMPLETED'
+    | 'ACCOUNT_VERIFICATION_REQUEST'
+    | 'ACCOUNT_VERIFICATION_DECIDED';
 }
 
 const STORAGE_KEY = 'campus_lost_found_notifications_v1';
 const READ_IDS_KEY = 'campus_lost_found_read_notif_ids_v1';
 const EVENT_NAME = 'app_notification_received';
+
+function canonicalNotifId(id: string): string {
+  if (id.startsWith('pending_claim_')) return `claim_pending_${id.slice('pending_claim_'.length)}`;
+  if (id.startsWith('approved_claim_')) return `claim_approved_${id.slice('approved_claim_'.length)}`;
+  if (id.startsWith('rejected_claim_')) return `claim_rejected_${id.slice('rejected_claim_'.length)}`;
+  if (id.startsWith('done_claim_')) return `claim_done_${id.slice('done_claim_'.length)}`;
+  if (id.startsWith('pending_satpam_')) return `titipan_new_${id.slice('pending_satpam_'.length)}`;
+  return id;
+}
+
+function notifContentKey(n: Pick<AppNotification, 'title' | 'body'>): string {
+  return `content:${n.title.trim().toLowerCase()}|${n.body.trim().toLowerCase()}`;
+}
+
+function isClockTimestampLabel(label: string): boolean {
+  return /^\d{1,2}[.:]\d{2}$/.test(label.trim());
+}
+
+export function dedupeNotifications(
+  list: AppNotification[],
+  readKeys: Set<string> = getReadNotificationIds()
+): AppNotification[] {
+  const byCanonicalId = new Map<string, number>();
+  const byContentKey = new Map<string, number>();
+  const result: AppNotification[] = [];
+
+  for (const raw of list) {
+    const cid = canonicalNotifId(raw.id);
+    const ckey = notifContentKey(raw);
+    const normalized: AppNotification = {
+      ...raw,
+      id: cid,
+      isRead: raw.isRead || readKeys.has(raw.id) || readKeys.has(cid) || readKeys.has(ckey),
+    };
+
+    const existingIdx = byCanonicalId.get(cid) ?? byContentKey.get(ckey);
+    if (existingIdx !== undefined) {
+      const existing = result[existingIdx];
+      // Utamakan entri yang memiliki jam aktual (mis. 11.06) dibanding label status generik ("Selesai").
+      const preferIncoming =
+        isClockTimestampLabel(normalized.createdAt) && !isClockTimestampLabel(existing.createdAt);
+      const merged: AppNotification = preferIncoming
+        ? { ...normalized, isRead: existing.isRead || normalized.isRead }
+        : { ...existing, isRead: existing.isRead || normalized.isRead };
+      result[existingIdx] = merged;
+      byCanonicalId.set(cid, existingIdx);
+      byContentKey.set(ckey, existingIdx);
+    } else {
+      const idx = result.length;
+      result.push(normalized);
+      byCanonicalId.set(cid, idx);
+      byContentKey.set(ckey, idx);
+    }
+  }
+
+  return result;
+}
+
+export function mergeIncomingNotification(item: AppNotification): AppNotification[] {
+  const current = getStoredNotifications();
+  const merged = dedupeNotifications([item, ...current]);
+  saveStoredNotifications(merged);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(EVENT_NAME, { detail: merged }));
+  }
+  return merged;
+}
 
 function getReadNotificationIds(): Set<string> {
   if (typeof window === 'undefined') return new Set();
@@ -178,6 +251,8 @@ export function sendBackgroundWebPush(payload: {
   url?: string;
   targetUserId?: string | null;
   targetRole?: string | null;
+  tag?: string;
+  type?: AppNotification['type'];
 }): void {
   if (typeof window === 'undefined') return;
   try {
@@ -217,19 +292,8 @@ export async function syncNotificationsFromIndexedDB(): Promise<void> {
 
     if (list && list.length > 0) {
       const current = getStoredNotifications();
-      const readIds = getReadNotificationIds();
-      let hasNew = false;
-      const merged = [...current];
-      for (const item of list) {
-        if (!merged.some((m) => m.id === item.id)) {
-          merged.unshift({
-            ...item,
-            isRead: item.isRead || readIds.has(item.id),
-          });
-          hasNew = true;
-        }
-      }
-      if (hasNew) {
+      const merged = dedupeNotifications([...list, ...current]);
+      if (merged.length !== current.length || JSON.stringify(merged) !== JSON.stringify(current)) {
         saveStoredNotifications(merged);
         window.dispatchEvent(new CustomEvent(EVENT_NAME, { detail: merged }));
       }
@@ -242,7 +306,7 @@ export async function syncNotificationsFromIndexedDB(): Promise<void> {
 export function syncActiveNotificationsFromState(
   currentUser: { id: string; role: string } | null,
   items: Array<{ id: string; title: string; type: string; storageType: string; status: string; securityPost?: string; reporterUserId: string; createdAtIso?: string; createdAt?: string }>,
-  claims: Array<{ id: string; itemId: string; itemTitle: string; claimantUserId: string; status: string; createdAtIso?: string; createdAt?: string; updatedAt?: string }>
+  claims: Array<{ id: string; itemId: string; itemTitle: string; claimantUserId: string; storageType?: string; status: string; createdAtIso?: string; createdAt?: string; updatedAt?: string }>
 ): void {
   if (!currentUser || typeof window === 'undefined') return;
   const current = getStoredNotifications();
@@ -251,10 +315,17 @@ export function syncActiveNotificationsFromState(
   let changed = false;
 
   const ensureNotif = (notif: Omit<AppNotification, 'isRead'>) => {
-    if (nextList.some((n) => n.id === notif.id)) return;
-    // Jika ID ini sudah pernah ditandai dibaca sebelumnya, jangan munculkan lagi sebagai belum dibaca.
-    if (readIds.has(notif.id)) return;
-    nextList.unshift({ ...notif, isRead: false });
+    const cid = canonicalNotifId(notif.id);
+    const ckey = notifContentKey(notif);
+    if (
+      nextList.some((n) => canonicalNotifId(n.id) === cid || notifContentKey(n) === ckey) ||
+      readIds.has(notif.id) ||
+      readIds.has(cid) ||
+      readIds.has(ckey)
+    ) {
+      return;
+    }
+    nextList.unshift({ ...notif, id: cid, isRead: false });
     changed = true;
   };
 
@@ -266,7 +337,7 @@ export function syncActiveNotificationsFromState(
     const itemClaims = claims.filter((c) => c.itemId === item.id && c.status === 'PENDING');
     for (const cl of itemClaims) {
       ensureNotif({
-        id: `pending_claim_${cl.id}`,
+        id: `claim_pending_${cl.id}`,
         title: 'Klaim Baru Masuk',
         body: `Seseorang mengajukan klaim atas barang temuan "${item.title}". Periksa dan verifikasi klaimnya.`,
         url: `/barang/${item.id}`,
@@ -281,10 +352,13 @@ export function syncActiveNotificationsFromState(
   const myClaims = claims.filter((c) => c.claimantUserId === currentUser.id);
   for (const cl of myClaims) {
     if (cl.status === 'APPROVED') {
+      const isAtFinder = cl.storageType === 'FINDER';
       ensureNotif({
-        id: `approved_claim_${cl.id}`,
+        id: `claim_approved_${cl.id}`,
         title: 'Klaim Disetujui!',
-        body: `Klaim Anda untuk barang "${cl.itemTitle}" telah disetujui. QR Code dan tiket Anda sudah terbit.`,
+        body: isAtFinder
+          ? `Klaim Anda untuk barang "${cl.itemTitle}" telah disetujui. Hubungi penemu lewat nomor WhatsApp yang kini terbuka.`
+          : `Klaim Anda untuk barang "${cl.itemTitle}" telah disetujui. QR Code dan kode tiket pengambilan Anda sudah terbit.`,
         url: '/klaim',
         createdAt: 'Tersedia',
         createdAtIso: cl.updatedAt || cl.createdAtIso || new Date().toISOString(),
@@ -292,7 +366,7 @@ export function syncActiveNotificationsFromState(
       });
     } else if (cl.status === 'REJECTED') {
       ensureNotif({
-        id: `rejected_claim_${cl.id}`,
+        id: `claim_rejected_${cl.id}`,
         title: 'Klaim Ditolak',
         body: `Klaim Anda untuk barang "${cl.itemTitle}" tidak disetujui oleh petugas.`,
         url: '/klaim',
@@ -302,7 +376,7 @@ export function syncActiveNotificationsFromState(
       });
     } else if (cl.status === 'SELESAI') {
       ensureNotif({
-        id: `done_claim_${cl.id}`,
+        id: `claim_done_${cl.id}`,
         title: 'Serah Terima Selesai',
         body: `Barang "${cl.itemTitle}" telah resmi diserahkan kepada Anda.`,
         url: '/klaim',
@@ -320,7 +394,7 @@ export function syncActiveNotificationsFromState(
     );
     for (const item of pendingItems) {
       ensureNotif({
-        id: `pending_satpam_${item.id}`,
+        id: `titipan_new_${item.id}`,
         title: 'Titipan Barang Baru',
         body: `Ada barang temuan "${item.title}" yang akan dititipkan di ${item.securityPost || 'Pos Satpam'}.`,
         url: '/satpam?tab=TITIPAN',
@@ -329,6 +403,49 @@ export function syncActiveNotificationsFromState(
         type: 'TITIPAN_NEW',
       });
     }
+  }
+
+  if (changed) {
+    const deduped = dedupeNotifications(nextList, readIds);
+    saveStoredNotifications(deduped);
+    window.dispatchEvent(new CustomEvent(EVENT_NAME, { detail: deduped }));
+  }
+}
+
+export function syncAdminPendingAccountNotifications(
+  currentUser: { id: string; role: string } | null,
+  accounts: Array<{
+    id: string;
+    name: string;
+    identifier: string;
+    department?: string;
+    ktmUrl?: string | null;
+    ktmVerified?: boolean;
+    createdAt?: string;
+  }>
+): void {
+  if (!currentUser || currentUser.role !== 'SUPERADMIN' || typeof window === 'undefined') return;
+
+  const current = getStoredNotifications();
+  const readIds = getReadNotificationIds();
+  const nextList = [...current];
+  let changed = false;
+
+  const pendingAccounts = accounts.filter((acc) => Boolean(acc.ktmUrl) && !acc.ktmVerified);
+  for (const acc of pendingAccounts) {
+    const id = `pending_account_${acc.id}`;
+    if (nextList.some((n) => n.id === id) || readIds.has(id)) continue;
+    nextList.unshift({
+      id,
+      title: 'Permintaan Verifikasi Akun',
+      body: `${acc.name} (NIM ${acc.identifier}) menunggu persetujuan pembuatan akun.`,
+      url: '/admin?tab=VERIFIKASI_KTM',
+      createdAt: 'Menunggu',
+      createdAtIso: new Date().toISOString(),
+      isRead: false,
+      type: 'ACCOUNT_VERIFICATION_REQUEST',
+    });
+    changed = true;
   }
 
   if (changed) {
@@ -344,17 +461,12 @@ export function getStoredNotifications(): AppNotification[] {
     if (!raw) return [];
     const list = JSON.parse(raw) as AppNotification[];
     const readIds = getReadNotificationIds();
-    // Deduplikasi berdasarkan ID saja agar item dengan judul/isi sama tidak terhapus lalu dibuat ulang sebagai belum dibaca
-    const unique: AppNotification[] = [];
-    for (const item of list) {
-      if (!unique.some((u) => u.id === item.id)) {
-        unique.push({
-          ...item,
-          isRead: item.isRead || readIds.has(item.id),
-        });
-      }
+    const deduped = dedupeNotifications(list, readIds);
+    // Bersihkan duplikat lama di localStorage secara otomatis bila ditemukan.
+    if (deduped.length !== list.length) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(deduped.slice(0, 50)));
     }
-    return unique;
+    return deduped;
   } catch {
     return [];
   }
@@ -363,7 +475,8 @@ export function getStoredNotifications(): AppNotification[] {
 export function saveStoredNotifications(list: AppNotification[]): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(list.slice(0, 50)));
+    const deduped = dedupeNotifications(list);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(deduped.slice(0, 50)));
   } catch (error) {
     console.error('Gagal menyimpan riwayat notifikasi:', error);
   }
@@ -419,10 +532,16 @@ export async function clearStoredNotifications(): Promise<void> {
 }
 
 export function markNotificationAsRead(id: string): AppNotification[] {
-  addReadNotificationIds([id]);
-  markIndexedDBNotificationsRead(id);
+  const cid = canonicalNotifId(id);
   const current = getStoredNotifications();
-  const updated = current.map((n) => (n.id === id ? { ...n, isRead: true } : n));
+  const matched = current.find((n) => n.id === id || canonicalNotifId(n.id) === cid);
+  addReadNotificationIds(
+    matched ? [id, cid, notifContentKey(matched)] : [id, cid]
+  );
+  markIndexedDBNotificationsRead(id);
+  const updated = current.map((n) =>
+    n.id === id || canonicalNotifId(n.id) === cid ? { ...n, isRead: true } : n
+  );
   saveStoredNotifications(updated);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(EVENT_NAME, { detail: updated }));
@@ -432,7 +551,9 @@ export function markNotificationAsRead(id: string): AppNotification[] {
 
 export function markAllNotificationsAsRead(): AppNotification[] {
   const current = getStoredNotifications();
-  addReadNotificationIds(current.map((n) => n.id));
+  addReadNotificationIds(
+    current.flatMap((n) => [n.id, canonicalNotifId(n.id), notifContentKey(n)])
+  );
   markIndexedDBNotificationsRead();
   const updated = current.map((n) => ({ ...n, isRead: true }));
   saveStoredNotifications(updated);
@@ -451,17 +572,15 @@ export async function dispatchPushNotification(payload: {
   skipSystemPopup?: boolean;
 }): Promise<void> {
   const current = getStoredNotifications();
-  const notifId = payload.id || `notif_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const notifId = canonicalNotifId(
+    payload.id || `notif_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
+  );
+  const ckey = notifContentKey(payload);
 
-  // Cegah duplikasi notifikasi: jika ID atau judul & isi yang sama sudah ada, abaikan
-  const isDuplicate = current.some((n) => {
-    if (payload.id && n.id === payload.id) return true;
-    if (n.title === payload.title && n.body === payload.body) {
-      const diff = Date.now() - new Date(n.createdAtIso).getTime();
-      return Number.isNaN(diff) || diff < 120000;
-    }
-    return false;
-  });
+  // Cegah duplikasi notifikasi: jika ID kanonik atau konten (judul + isi) sudah ada, abaikan.
+  const isDuplicate = current.some(
+    (n) => canonicalNotifId(n.id) === notifId || notifContentKey(n) === ckey
+  );
   if (isDuplicate) {
     return;
   }

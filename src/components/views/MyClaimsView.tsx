@@ -415,12 +415,21 @@ export default function MyClaimsView() {
                         <span>Barang Telah Berhasil Diserahkan</span>
                       </div>
                       <div className="text-xs text-slate-800 space-y-1">
-                        <p>
-                          Tiket Pengambilan:{' '}
-                          <span className="font-mono font-bold text-slate-900">
-                            {clm.ticketCode || '-'}
-                          </span>
-                        </p>
+                        {clm.storageType === 'SATPAM' ? (
+                          <p>
+                            Tiket Pengambilan:{' '}
+                            <span className="font-mono font-bold text-slate-900">
+                              {clm.ticketCode || '-'}
+                            </span>
+                          </p>
+                        ) : (
+                          <p>
+                            Metode Penyerahan:{' '}
+                            <span className="font-semibold text-slate-900">
+                              Langsung ke Penemu
+                            </span>
+                          </p>
+                        )}
                         {associatedItem?.handoverInfo && (
                           <>
                             <p>
@@ -469,9 +478,13 @@ export default function MyClaimsView() {
                       itemTitle={clm.itemTitle}
                       category={associatedItem?.category || 'Barang Kampus'}
                       headerLabel={
-                        isLostItemReport
-                          ? 'Tiket Penyerahan Barang Hilang'
-                          : 'Tiket Pengambilan Resmi'
+                        clm.storageType === 'FINDER'
+                          ? isLostItemReport
+                            ? 'Serah Terima Langsung ke Pemilik'
+                            : 'Serah Terima Langsung ke Penemu'
+                          : isLostItemReport
+                            ? 'Tiket Penyerahan Barang Hilang'
+                            : 'Tiket Pengambilan Resmi'
                       }
                       recipientLabel={isLostItemReport ? 'Pemilik Barang' : 'Pemilik Sah'}
                       claimantName={

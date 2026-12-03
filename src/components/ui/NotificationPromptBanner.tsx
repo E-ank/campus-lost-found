@@ -85,10 +85,14 @@ export default function NotificationPromptBanner() {
           </div>
           <div>
             <p className="text-xs font-black tracking-tight leading-tight">
-              Aktifkan Push Notifikasi Kampus
+              {currentUser.role === 'SUPERADMIN'
+                ? 'Aktifkan Push Notifikasi Admin'
+                : 'Aktifkan Push Notifikasi Kampus'}
             </p>
             <p className="text-[11px] text-blue-50 mt-0.5 leading-snug">
-              Dapatkan pemberitahuan seketika saat ada titipan barang di pos atau status klaim Anda diverifikasi.
+              {currentUser.role === 'SUPERADMIN'
+                ? 'Terima notifikasi langsung di perangkat Anda setiap kali ada permintaan verifikasi pembuatan akun baru.'
+                : 'Dapatkan pemberitahuan seketika saat status verifikasi akun, titipan barang di pos, atau klaim Anda diperbarui.'}
             </p>
           </div>
         </div>

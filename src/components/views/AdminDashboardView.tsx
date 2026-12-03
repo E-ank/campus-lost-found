@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import {
-  AlertTriangle,
+  Bell,
   Building2,
   Camera,
   Check,
@@ -29,6 +30,11 @@ import { useApp } from '@/context/AppContext';
 import ComplaintQueue from '@/components/ui/ComplaintQueue';
 import ReportQueue from '@/components/ui/ReportQueue';
 import { DEFAULT_ACCOUNT_PASSWORD } from '@/lib/accounts';
+import {
+  getNotificationPermission,
+  requestNotificationPermission,
+  syncAdminPendingAccountNotifications,
+} from '@/lib/notifications';
 import { ROLE_LABELS, USER_ROLES } from '@/lib/roles';
 import { createClient } from '@/lib/supabase/client';
 import { fetchRegisteredAccounts } from '@/lib/supabase/queries';
@@ -48,7 +54,35 @@ function accountRoleBadgeClass(role: UserRole): string {
   }
 }
 
+const VALID_ADMIN_TABS = new Set([
+  'MASTER',
+  'VERIFIKASI_KTM',
+  'AKUN',
+  'IMPOR',
+  'LAPORAN',
+  'DOKUMEN',
+  'PENGADUAN',
+] as const);
+
+type AdminSubTab =
+  | 'MASTER'
+  | 'VERIFIKASI_KTM'
+  | 'AKUN'
+  | 'IMPOR'
+  | 'LAPORAN'
+  | 'DOKUMEN'
+  | 'PENGADUAN';
+
 export default function AdminDashboardView() {
+  return (
+    <Suspense fallback={<div className="p-8 text-center text-xs text-slate-600">Memuat panel admin...</div>}>
+      <AdminDashboardInner />
+    </Suspense>
+  );
+}
+
+function AdminDashboardInner() {
+  const searchParams = useSearchParams();
   const {
     currentUser,
     items,
@@ -62,13 +96,28 @@ export default function AdminDashboardView() {
     complaints,
     dataError,
     refreshData,
-    dismissSpamItem,
     showToast,
+    notifyAccountVerificationDecided,
   } = useApp();
 
-  const [adminSubTab, setAdminSubTab] = useState<
-    'MASTER' | 'VERIFIKASI_KTM' | 'AKUN' | 'IMPOR' | 'LAPORAN' | 'MODERASI' | 'DOKUMEN' | 'PENGADUAN'
-  >('MASTER');
+  const rawTabParam = searchParams.get('tab')?.toUpperCase() ?? null;
+  const urlTab: AdminSubTab | null =
+    rawTabParam && VALID_ADMIN_TABS.has(rawTabParam as AdminSubTab)
+      ? (rawTabParam as AdminSubTab)
+      : null;
+  const [manualSubTab, setManualSubTab] = useState<AdminSubTab | null>(null);
+  const [lastUrlTab, setLastUrlTab] = useState<string | null>(rawTabParam);
+  if (rawTabParam !== lastUrlTab) {
+    setLastUrlTab(rawTabParam);
+    setManualSubTab(null);
+  }
+  const adminSubTab: AdminSubTab = manualSubTab ?? urlTab ?? 'MASTER';
+  const setAdminSubTab = (tab: AdminSubTab) => setManualSubTab(tab);
+
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(
+    () => getNotificationPermission()
+  );
+  const [enablingPush, setEnablingPush] = useState(false);
   const [newLocationName, setNewLocationName] = useState('');
   const [newCategoryName, setNewCategoryName] = useState('');
   const [masterBusy, setMasterBusy] = useState<'LOCATION' | 'CATEGORY' | null>(null);
@@ -84,7 +133,6 @@ export default function AdminDashboardView() {
   const [managingId, setManagingId] = useState<string | null>(null);
   const [roleDraft, setRoleDraft] = useState<UserRole>('MAHASISWA');
   const [accountBusy, setAccountBusy] = useState<string | null>(null);
-  const [spamBusyId, setSpamBusyId] = useState<string | null>(null);
 
   const [ktmStatusFilter, setKtmStatusFilter] = useState<'PENDING' | 'VERIFIED' | 'SEMUA'>('PENDING');
   const [ktmSearch, setKtmSearch] = useState('');
@@ -97,6 +145,7 @@ export default function AdminDashboardView() {
         const rows = await fetchRegisteredAccounts(supabase);
         setAccounts(rows);
         setAccountsError(false);
+        syncAdminPendingAccountNotifications(currentUser, rows);
       } catch (err) {
         console.error('Failed to load accounts:', err);
         setAccountsError(true);
@@ -104,7 +153,7 @@ export default function AdminDashboardView() {
         setAccountsLoading(false);
       }
     },
-    [supabase]
+    [currentUser, supabase]
   );
 
   useEffect(() => {
@@ -114,6 +163,7 @@ export default function AdminDashboardView() {
         if (active) {
           setAccounts(rows);
           setAccountsError(false);
+          syncAdminPendingAccountNotifications(currentUser, rows);
         }
       })
       .catch((err) => {
@@ -126,7 +176,34 @@ export default function AdminDashboardView() {
     return () => {
       active = false;
     };
-  }, [supabase]);
+  }, [currentUser, supabase]);
+
+  // Muat ulang antrean akun secara otomatis saat ada permintaan verifikasi baru via Realtime.
+  useEffect(() => {
+    const handleAccountsRefresh = () => {
+      void loadAccounts(true);
+    };
+    window.addEventListener('app_accounts_refresh', handleAccountsRefresh);
+    return () => window.removeEventListener('app_accounts_refresh', handleAccountsRefresh);
+  }, [loadAccounts]);
+
+  const handleEnableAdminPush = async () => {
+    if (enablingPush) return;
+    setEnablingPush(true);
+    try {
+      const granted = await requestNotificationPermission(currentUser?.id, currentUser?.role);
+      setNotifPermission(granted ? 'granted' : getNotificationPermission());
+      if (granted) {
+        showToast(
+          'Push Notifikasi Admin Aktif',
+          'Anda akan menerima notifikasi setiap ada permintaan persetujuan akun baru.',
+          'success'
+        );
+      }
+    } finally {
+      setEnablingPush(false);
+    }
+  };
 
   useEffect(() => {
     if (!viewingKtmAccount) return;
@@ -184,50 +261,6 @@ export default function AdminDashboardView() {
       return matchesRole && matchesStatus && matchesQuery;
     });
   }, [accountRole, accountSearch, accountStatus, accounts]);
-
-  // Data moderasi nyata dari klaim ditolak berulang & laporan spam di database.
-  const suspiciousAccounts = useMemo(() => {
-    const grouped = new Map<
-      string,
-      {
-        userId: string;
-        name: string;
-        identifier: string;
-        department: string;
-        rejectedCount: number;
-        lastItemTitle: string;
-        isActive: boolean;
-      }
-    >();
-
-    for (const clm of claims) {
-      if (clm.status !== 'REJECTED') continue;
-      const existing = grouped.get(clm.claimantUserId);
-      const matchedAccount = accounts.find((a) => a.id === clm.claimantUserId);
-      if (existing) {
-        existing.rejectedCount += 1;
-      } else {
-        grouped.set(clm.claimantUserId, {
-          userId: clm.claimantUserId,
-          name: matchedAccount?.name || clm.claimantName,
-          identifier: matchedAccount?.identifier || clm.claimantId,
-          department: matchedAccount?.department || clm.claimantDept,
-          rejectedCount: 1,
-          lastItemTitle: clm.itemTitle,
-          isActive: matchedAccount ? matchedAccount.isActive : true,
-        });
-      }
-    }
-
-    return Array.from(grouped.values())
-      .filter((entry) => entry.rejectedCount >= 2)
-      .sort((a, b) => b.rejectedCount - a.rejectedCount);
-  }, [accounts, claims]);
-
-  const spamItems = useMemo(
-    () => items.filter((item) => item.isSpamReported),
-    [items]
-  );
 
   const toggleAccountPanel = (account: RegisteredAccount) => {
     if (managingId === account.id) {
@@ -339,9 +372,14 @@ export default function AdminDashboardView() {
       account.id,
       { action: 'verify-ktm', approved, clearDocument },
       `${account.id}:ktm`,
-      approved ? 'KTM Disetujui' : clearDocument ? 'KTM Ditolak' : 'Verifikasi Dibatalkan'
+      approved ? 'Akun Disetujui' : clearDocument ? 'Pengajuan Ditolak' : 'Persetujuan Dibatalkan'
     );
     if (success) {
+      notifyAccountVerificationDecided({
+        userId: account.id,
+        approved,
+        rejected: clearDocument,
+      });
       setAccounts((prev) =>
         prev.map((acc) =>
           acc.id === account.id
@@ -361,40 +399,6 @@ export default function AdminDashboardView() {
           setViewingKtmAccount((prev) => (prev ? { ...prev, ktmVerified: approved } : null));
         }
       }
-    }
-  };
-
-  const handleDeleteSpamItem = async (itemId: string, title: string) => {
-    if (spamBusyId) return;
-    const confirmed = window.confirm(
-      `Hapus laporan spam "${title}" beserta klaim dan fotonya secara permanen?`
-    );
-    if (!confirmed) return;
-
-    setSpamBusyId(itemId);
-    try {
-      const response = await fetch(`/api/admin/items/${itemId}`, { method: 'DELETE' });
-      const payload = (await response.json().catch(() => ({}))) as { error?: string; message?: string };
-      if (!response.ok) {
-        showToast('Gagal Menghapus', payload.error ?? 'Terjadi kesalahan pada server.', 'error');
-        return;
-      }
-      showToast('Laporan Dihapus', payload.message ?? 'Laporan spam berhasil dihapus.');
-      await refreshData();
-    } catch {
-      showToast('Gagal Menghapus', 'Tidak dapat menghubungi server.', 'error');
-    } finally {
-      setSpamBusyId(null);
-    }
-  };
-
-  const handleDismissSpam = async (itemId: string) => {
-    if (spamBusyId) return;
-    setSpamBusyId(itemId);
-    try {
-      await dismissSpamItem(itemId);
-    } finally {
-      setSpamBusyId(null);
     }
   };
 
@@ -557,11 +561,10 @@ export default function AdminDashboardView() {
       <div className="flex flex-wrap gap-2 lg:gap-3 p-1.5 bg-slate-200 rounded-2xl border border-slate-300">
         {[
           { id: 'MASTER', label: 'Data master', count: 0 },
-          { id: 'VERIFIKASI_KTM', label: 'Verifikasi KTM', count: ktmPendingCount },
+          { id: 'VERIFIKASI_KTM', label: 'Persetujuan akun', count: ktmPendingCount },
           { id: 'AKUN', label: 'Akun terdaftar', count: 0 },
           { id: 'IMPOR', label: 'Impor akun', count: 0 },
           { id: 'LAPORAN', label: 'Laporan', count: 0 },
-          { id: 'MODERASI', label: 'Moderasi', count: spamItems.length + suspiciousAccounts.length },
           { id: 'DOKUMEN', label: 'Dokumentasi', count: 0 },
           { id: 'PENGADUAN', label: 'Pengaduan', count: complaints.filter((c) => c.status === 'Menunggu').length },
         ].map((tab) => (
@@ -722,10 +725,10 @@ export default function AdminDashboardView() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                  <GraduationCap className="w-5 h-5 text-purple-700" /> Verifikasi Kartu Tanda Mahasiswa (KTM)
+                  <GraduationCap className="w-5 h-5 text-purple-700" /> Persetujuan Pembuatan Akun &amp; Verifikasi KTM
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Tinjau foto fisik KTM mahasiswa untuk memvalidasi Nama, NIM, dan Program Studi secara manual.
+                  Semua akun mahasiswa baru wajib ditinjau dan disetujui manual oleh Admin berdasarkan foto KTM atau Biodata SIAKAD.
                 </p>
               </div>
               <button
@@ -738,6 +741,30 @@ export default function AdminDashboardView() {
                 <span>Segarkan Data</span>
               </button>
             </div>
+
+            {notifPermission === 'default' && (
+              <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Bell className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-xs font-extrabold text-blue-950">
+                      Push Notifikasi Permintaan Akun Belum Aktif
+                    </p>
+                    <p className="text-xs text-blue-900 mt-0.5 leading-relaxed">
+                      Aktifkan izin notifikasi browser agar perangkat Anda berbunyi seketika saat ada mahasiswa mengajukan verifikasi akun baru.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleEnableAdminPush()}
+                  disabled={enablingPush}
+                  className="shrink-0 min-h-11 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold transition shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+                >
+                  {enablingPush ? 'Mengaktifkan...' : 'Aktifkan Push Notifikasi'}
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <button
@@ -958,7 +985,7 @@ export default function AdminDashboardView() {
                             className="flex-1 min-h-11 py-2 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-black transition flex items-center justify-center gap-1.5 shadow-sm"
                           >
                             {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                            <span>Setujui KTM</span>
+                            <span>Setujui Akun</span>
                           </button>
                           <button
                             type="button"
@@ -1292,152 +1319,7 @@ export default function AdminDashboardView() {
         </div>
       )}
 
-      {/* SUB-TAB 5: MODERASI (TERHUBUNG DATABASE NYATA) */}
-      {adminSubTab === 'MODERASI' && (
-        <div className="grid lg:grid-cols-2 gap-6">
-          <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm space-y-5">
-            <div>
-              <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                <ShieldAlert className="w-5 h-5 text-rose-700" /> Akun dengan Penolakan Berulang
-              </h3>
-              <p className="text-xs text-slate-600 mt-0.5">
-                Otomatis memantau akun yang klaimnya ditolak 2 kali atau lebih.
-              </p>
-            </div>
-
-            {suspiciousAccounts.length === 0 ? (
-              <div className="bg-slate-50 rounded-2xl p-8 border border-slate-200 text-center space-y-1">
-                <p className="text-xs font-bold text-slate-800">Tidak ada akun mencurigakan</p>
-                <p className="text-[11px] text-slate-600">
-                  Belum ada akun dengan penolakan klaim berulang pada data saat ini.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {suspiciousAccounts.map((acc) => {
-                  const busy = accountBusy === `${acc.userId}:status`;
-                  return (
-                    <div
-                      key={acc.userId}
-                      className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <p className="text-xs font-black text-slate-900">{acc.name}</p>
-                          <p className="text-[11px] text-slate-600 font-mono">
-                            {acc.identifier} · {acc.department}
-                          </p>
-                        </div>
-                        <span className="text-[10px] font-black px-2 py-1 rounded bg-rose-700 text-white shrink-0">
-                          {acc.rejectedCount}x Ditolak
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-700">
-                        Klaim terakhir: <strong>{acc.lastItemTitle}</strong>
-                      </p>
-                      <button
-                        type="button"
-                        disabled={
-                          accountsLoading ||
-                          accountBusy !== null ||
-                          acc.userId === currentUser?.id
-                        }
-                        onClick={() => {
-                          const targetAcc = accounts.find((a) => a.id === acc.userId);
-                          if (!targetAcc) {
-                            showToast(
-                              'Akun Belum Tersedia',
-                              'Daftar akun masih dimuat atau gagal diambil. Coba muat ulang tab Akun.',
-                              'error'
-                            );
-                            return;
-                          }
-                          void handleAccountStatus(targetAcc);
-                        }}
-                        className={`w-full min-h-11 py-2 rounded-xl text-white text-xs font-bold transition disabled:opacity-50 ${
-                          acc.isActive
-                            ? 'bg-rose-700 hover:bg-rose-800'
-                            : 'bg-emerald-700 hover:bg-emerald-800'
-                        }`}
-                      >
-                        {busy
-                          ? 'Memproses...'
-                          : acc.isActive
-                            ? 'Bekukan / Nonaktifkan Akun'
-                            : 'Aktifkan Kembali Akun'}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm space-y-5">
-            <div>
-              <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                <AlertTriangle className="w-5 h-5 text-amber-700" /> Laporan Spam
-              </h3>
-              <p className="text-xs text-slate-600 mt-0.5">
-                Daftar postingan yang ditandai sebagai spam atau tidak pantas oleh pengguna.
-              </p>
-            </div>
-
-            {spamItems.length === 0 ? (
-              <div className="bg-slate-50 rounded-2xl p-8 border border-slate-200 text-center space-y-1">
-                <p className="text-xs font-bold text-slate-800">Aman. Tidak ada laporan spam.</p>
-                <p className="text-[11px] text-slate-600">
-                  Postingan yang dilaporkan pengguna akan masuk ke daftar ini.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {spamItems.map((spm) => (
-                  <div
-                    key={spm.id}
-                    className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3"
-                  >
-                    <div>
-                      <p className="text-xs font-bold text-slate-900">&quot;{spm.title}&quot;</p>
-                      <p className="text-[11px] text-slate-600 mt-0.5">
-                        Pelapor: {spm.reporterName} · {spm.location}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <a
-                        href={`/barang/${spm.id}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="min-h-11 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" /> Lihat
-                      </a>
-                      <button
-                        type="button"
-                        disabled={spamBusyId !== null}
-                        onClick={() => void handleDeleteSpamItem(spm.id, spm.title)}
-                        className="flex-1 min-h-11 py-2 px-3 rounded-xl bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white text-xs font-bold"
-                      >
-                        {spamBusyId === spm.id ? 'Memproses...' : 'Hapus'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={spamBusyId !== null}
-                        onClick={() => void handleDismissSpam(spm.id)}
-                        className="flex-1 min-h-11 py-2 px-3 rounded-xl bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-800 text-xs font-bold"
-                      >
-                        Abaikan
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* SUB-TAB 6: DOKUMENTASI */}
+      {/* SUB-TAB 5: DOKUMENTASI */}
       {adminSubTab === 'DOKUMEN' && (
         <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm space-y-6">
           <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
@@ -1586,7 +1468,7 @@ export default function AdminDashboardView() {
                       onClick={() => void handleVerifyKtm(viewingKtmAccount, true, false)}
                       className="min-h-11 px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-black shadow-sm transition flex items-center gap-1.5"
                     >
-                      <Check className="w-4 h-4" /> Setujui KTM
+                      <Check className="w-4 h-4" /> Setujui Akun
                     </button>
                   </>
                 ) : (

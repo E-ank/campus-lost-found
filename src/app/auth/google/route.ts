@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 
 function sanitizeNextPath(nextParam: string | null): string {
-  if (!nextParam || !nextParam.startsWith('/') || nextParam.startsWith('//')) {
+  if (!nextParam || !nextParam.startsWith('/') || nextParam.startsWith('//') || nextParam.includes('\\')) {
     return '/';
   }
   return nextParam;
@@ -13,12 +13,16 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const origin = url.origin;
   const next = sanitizeNextPath(url.searchParams.get('next'));
+  const mode = url.searchParams.get('mode') === 'link' ? 'link' : 'login';
 
   const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
 
   // Fallback otomatis ke Supabase OAuth jika GOOGLE_CLIENT_SECRET belum diisi di environment
   if (!clientId || !clientSecret) {
+    if (mode === 'link') {
+      return NextResponse.redirect(`${origin}/akun/pengaturan?googleLinkError=google_oauth_not_configured`);
+    }
     const supabase = await createClient();
     const { data, error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
@@ -54,7 +58,7 @@ export async function GET(request: Request) {
   const response = NextResponse.redirect(googleAuthUrl.toString());
   response.cookies.set(
     'google_oauth_state',
-    JSON.stringify({ state, rawNonce, next }),
+    JSON.stringify({ state, rawNonce, next, mode }),
     {
       httpOnly: true,
       sameSite: 'lax',

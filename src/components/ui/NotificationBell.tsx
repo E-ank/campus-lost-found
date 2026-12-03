@@ -8,6 +8,7 @@ import {
   PackageCheck,
   PackagePlus,
   ShieldCheck,
+  UserCheck,
   X,
 } from 'lucide-react';
 import {
@@ -16,8 +17,8 @@ import {
   getStoredNotifications,
   markAllNotificationsAsRead,
   markNotificationAsRead,
+  mergeIncomingNotification,
   requestNotificationPermission,
-  saveStoredNotifications,
   syncNotificationsFromIndexedDB,
 } from '@/lib/notifications';
 import { useApp } from '@/context/AppContext';
@@ -59,18 +60,7 @@ function NotificationBellInner({ userId, userRole }: { userId: string; userRole:
     const handleSwMessage = (e: MessageEvent) => {
       if (e.data?.type === 'PUSH_NOTIFICATION_RECEIVED' && e.data.notification) {
         const item = e.data.notification as AppNotification;
-        const current = getStoredNotifications();
-        if (
-          current.some(
-            (c) =>
-              c.id === item.id ||
-              (c.title === item.title && c.body === item.body)
-          )
-        ) {
-          return;
-        }
-        const next = [item, ...current];
-        saveStoredNotifications(next);
+        const next = mergeIncomingNotification(item);
         setNotifications(next);
       }
     };
@@ -123,6 +113,10 @@ function NotificationBellInner({ userId, userRole }: { userId: string; userRole:
 
   const renderIcon = (type: AppNotification['type']) => {
     switch (type) {
+      case 'ACCOUNT_VERIFICATION_REQUEST':
+        return <UserCheck className="w-4 h-4 text-amber-700" />;
+      case 'ACCOUNT_VERIFICATION_DECIDED':
+        return <ShieldCheck className="w-4 h-4 text-blue-700" />;
       case 'TITIPAN_NEW':
         return <PackagePlus className="w-4 h-4 text-amber-700" />;
       case 'CLAIM_SUBMITTED':
@@ -195,7 +189,9 @@ function NotificationBellInner({ userId, userRole }: { userId: string; userRole:
               <div className="flex-1">
                 <p className="text-xs font-bold text-blue-950">Aktifkan Push Notifikasi</p>
                 <p className="text-[11px] text-blue-900 mt-0.5 leading-snug">
-                  Dapatkan info langsung saat ada titipan baru, klaim masuk, atau status klaim Anda diperbarui.
+                  {userRole === 'SUPERADMIN'
+                    ? 'Dapatkan pemberitahuan seketika saat ada permintaan verifikasi pembuatan akun baru dari mahasiswa.'
+                    : 'Dapatkan info langsung saat ada titipan baru, klaim masuk, atau status verifikasi akun Anda diperbarui.'}
                 </p>
                 <button
                   type="button"

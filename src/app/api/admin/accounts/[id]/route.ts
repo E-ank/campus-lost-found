@@ -3,6 +3,7 @@ import { createClient as createAdminClient, type SupabaseClient } from '@supabas
 import { createClient } from '@/lib/supabase/server';
 import { isUserRole, ROLE_LABELS } from '@/lib/roles';
 import { DEFAULT_ACCOUNT_PASSWORD } from '@/lib/accounts';
+import { sendServerWebPush } from '@/lib/push-dispatcher';
 
 const BAN_DURATION = '876000h';
 const UUID_PATTERN =
@@ -291,16 +292,38 @@ export async function PATCH(
     }
 
     if (verifyError) {
-      return errorResponse(`Gagal memperbarui verifikasi KTM: ${verifyError.message}`, 500);
+      return errorResponse(`Gagal memperbarui verifikasi akun: ${verifyError.message}`, 500);
+    }
+
+    // Kirim push notifikasi ke mahasiswa mengenai hasil persetujuan akun oleh Admin.
+    try {
+      await sendServerWebPush({
+        title: isApproved
+          ? 'Akun Anda Disetujui Admin'
+          : shouldClearDocument
+            ? 'Pengajuan Verifikasi Akun Ditolak'
+            : 'Status Verifikasi Akun Diperbarui',
+        body: isApproved
+          ? 'Akun Anda telah disetujui oleh Admin kampus. Kini Anda dapat melapor dan mengklaim barang.'
+          : shouldClearDocument
+            ? 'Berkas KTM/SIAKAD Anda belum dapat disetujui. Silakan unggah ulang foto yang jelas di Pengaturan Akun.'
+            : 'Status verifikasi akun Anda dikembalikan ke antrean tinjauan Admin.',
+        url: isApproved ? '/' : '/akun/pengaturan',
+        targetUserId: target.id,
+        type: 'ACCOUNT_VERIFICATION_DECIDED',
+        tag: `account_decision_${target.id}_${Date.now()}`,
+      });
+    } catch (pushErr) {
+      console.warn('Gagal mengirim push keputusan verifikasi akun ke mahasiswa:', pushErr);
     }
 
     return NextResponse.json({
       ok: true,
       message: isApproved
-        ? `KTM mahasiswa ${target.name} berhasil disetujui & diverifikasi.`
+        ? `Akun mahasiswa ${target.name} berhasil disetujui & diaktifkan penuh.`
         : shouldClearDocument
-          ? `Berkas KTM ${target.name} ditolak dan dikeluarkan dari antrean. Mahasiswa diminta mengunggah ulang.`
-          : `Status verifikasi KTM ${target.name} dibatalkan dan dikembalikan ke antrean.`,
+          ? `Pengajuan akun ${target.name} ditolak dan dikeluarkan dari antrean. Mahasiswa diminta mengunggah ulang.`
+          : `Status persetujuan akun ${target.name} dibatalkan dan dikembalikan ke antrean.`,
     });
   }
 

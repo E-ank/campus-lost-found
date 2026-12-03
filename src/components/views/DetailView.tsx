@@ -462,7 +462,10 @@ export default function DetailView() {
                 Penerima: <strong>{item.handoverInfo.claimedBy}</strong>
               </p>
               <p className="text-[11px] text-emerald-800">
-                Tiket {item.handoverInfo.ticketCode} • Verifikasi {item.handoverInfo.verifiedBy}
+                {item.storageType === 'SATPAM' && item.handoverInfo.ticketCode
+                  ? `Tiket ${item.handoverInfo.ticketCode} • `
+                  : 'Serah terima langsung • '}
+                Verifikasi {item.handoverInfo.verifiedBy}
               </p>
               {item.handoverInfo.photoUrl && (
                 <a href={item.handoverInfo.photoUrl} target="_blank" rel="noreferrer" className="block pt-1">
@@ -1156,7 +1159,9 @@ export default function DetailView() {
                         <span>Serah Terima Selesai</span>
                       </div>
                       <p className="text-xs text-slate-800 leading-relaxed">
-                        Barang telah resmi diserahkan kepada Anda. Tiket {myClaim.ticketCode || '-'} telah ditutup.
+                        {item.storageType === 'SATPAM'
+                          ? `Barang telah resmi diserahkan kepada Anda. Tiket ${myClaim.ticketCode || '-'} telah ditutup.`
+                          : 'Barang telah resmi diserahkan langsung oleh penemu kepada Anda.'}
                       </p>
                     </div>
                   ) : item.status === 'Selesai' ? (

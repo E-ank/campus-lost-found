@@ -25,6 +25,7 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
   supabase_google_signin_failed: 'Akun Google gagal masuk ke sistem autentikasi kampus.',
   google_oauth_not_configured: 'Login Google belum dikonfigurasi. Gunakan akun SIAKAD/Petugas atau hubungi Admin.',
   auth_callback_failed: 'Autentikasi callback gagal. Silakan coba masuk kembali.',
+  account_disabled: 'Akun Anda sedang dinonaktifkan. Hubungi Superadmin kampus untuk mengaktifkan kembali.',
 };
 
 function GoogleIcon({ className = 'w-4 h-4' }: { className?: string }) {
@@ -174,7 +175,7 @@ function LoginViewInner() {
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-start gap-2.5">
             <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
             <p className="text-xs text-slate-700 leading-relaxed">
-              Setelah masuk, Anda bisa langsung melihat daftar barang. Verifikasi identitas (foto KTM atau screenshot Biodata SIAKAD) hanya dilakukan sekali saat akan melapor atau mengklaim barang.
+              Demi keamanan kampus, pendaftaran akun mahasiswa baru wajib melengkapi biodata, mengunggah foto KTM atau screenshot Biodata SIAKAD, dan menunggu persetujuan manual Admin. Pemilik akun SIAKAD lama juga bisa menautkan akun Google di menu Pengaturan Akun.
             </p>
           </div>
         </div>

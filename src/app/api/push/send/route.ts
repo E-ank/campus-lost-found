@@ -1,9 +1,6 @@
 import { NextResponse } from 'next/server';
-import webpush from 'web-push';
-import { createClient as createAdminClient } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/server';
-import { VAPID_PRIVATE_KEY, VAPID_PUBLIC_KEY, VAPID_SUBJECT } from '@/lib/push-server';
-import { getMemorySubscriptions, isAllowedPushEndpoint, removeMemoryEndpoints } from '../subscribe/route';
+import { sendServerWebPush } from '@/lib/push-dispatcher';
 
 interface SendPayload {
   title: string;
@@ -12,17 +9,11 @@ interface SendPayload {
   targetUserId?: string | null;
   targetRole?: string | null;
   tag?: string;
+  type?: string;
 }
 
 const ALLOWED_TARGET_ROLES = new Set(['SATPAM', 'SUPERADMIN', 'MAHASISWA', 'DOSEN']);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function sanitizeUrl(input?: string): string {
-  if (!input || !input.startsWith('/') || input.startsWith('//') || input.includes('\\')) {
-    return '/';
-  }
-  return input.slice(0, 200);
-}
 
 export async function POST(request: Request) {
   try {
@@ -46,16 +37,6 @@ export async function POST(request: Request) {
     }
 
     const isStaffUser = requester?.role === 'SUPERADMIN' || requester?.role === 'SATPAM';
-
-    if (!VAPID_PRIVATE_KEY) {
-      return NextResponse.json({
-        success: false,
-        skipped: true,
-        message: 'VAPID_PRIVATE_KEY belum dikonfigurasi di server.',
-      });
-    }
-
-    webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 
     let payload: SendPayload;
     try {
@@ -92,109 +73,17 @@ export async function POST(request: Request) {
       }
     }
 
-    const targetUrl = sanitizeUrl(payload.url);
-    const subsToSend: webpush.PushSubscription[] = [];
-    const endpointsToRemove: string[] = [];
-
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (url && serviceKey) {
-      const admin = createAdminClient(url, serviceKey, {
-        auth: { autoRefreshToken: false, persistSession: false },
-      });
-
-      try {
-        let query = admin.from('push_subscriptions').select('subscription, user_id, role');
-        if (payload.targetUserId) {
-          query = query.eq('user_id', payload.targetUserId);
-        } else if (payload.targetRole) {
-          query = query.eq('role', payload.targetRole);
-        }
-        const { data } = await query;
-        if (data && data.length > 0) {
-          for (const row of data) {
-            const sub = row.subscription as webpush.PushSubscription | undefined;
-            if (sub?.endpoint && isAllowedPushEndpoint(sub.endpoint)) {
-              subsToSend.push(sub);
-            }
-          }
-        }
-      } catch {
-        // Fallback ke memori jika tabel belum ada
-      }
-    }
-
-    const memorySubs = getMemorySubscriptions();
-    for (const item of memorySubs) {
-      if (!isAllowedPushEndpoint(item.endpoint)) continue;
-      if (payload.targetUserId && item.userId === payload.targetUserId) {
-        subsToSend.push(item.subscription as webpush.PushSubscription);
-      } else if (payload.targetRole && item.role === payload.targetRole) {
-        subsToSend.push(item.subscription as webpush.PushSubscription);
-      } else if (!payload.targetUserId && !payload.targetRole) {
-        subsToSend.push(item.subscription as webpush.PushSubscription);
-      }
-    }
-
-    const uniqueSubs = new Map<string, webpush.PushSubscription>();
-    for (const sub of subsToSend) {
-      if (sub && sub.endpoint) {
-        uniqueSubs.set(sub.endpoint, sub);
-      }
-    }
-
-    const notifId = payload.tag || `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-    const notificationPayload = JSON.stringify({
-      id: notifId,
+    const result = await sendServerWebPush({
       title,
       body,
-      url: targetUrl,
-      icon: '/icons/icon-192.png',
-      badge: '/icons/icon-192.png',
-      tag: notifId,
+      url: payload.url,
+      targetUserId: payload.targetUserId,
+      targetRole: payload.targetRole,
+      tag: payload.tag,
+      type: payload.type,
     });
 
-    let deliveredCount = 0;
-    let failedCount = 0;
-
-    const sendPromises = Array.from(uniqueSubs.values()).map(async (sub) => {
-      try {
-        await webpush.sendNotification(sub, notificationPayload, {
-          TTL: 86400,
-          urgency: 'high',
-        });
-        deliveredCount += 1;
-      } catch (err: unknown) {
-        failedCount += 1;
-        const error = err as { statusCode?: number };
-        if (error.statusCode === 404 || error.statusCode === 410) {
-          endpointsToRemove.push(sub.endpoint);
-        }
-      }
-    });
-
-    await Promise.allSettled(sendPromises);
-
-    if (endpointsToRemove.length > 0) {
-      removeMemoryEndpoints(endpointsToRemove);
-      if (url && serviceKey) {
-        try {
-          const admin = createAdminClient(url, serviceKey, {
-            auth: { autoRefreshToken: false, persistSession: false },
-          });
-          await admin.from('push_subscriptions').delete().in('endpoint', endpointsToRemove);
-        } catch {
-          // Abaikan
-        }
-      }
-    }
-
-    return NextResponse.json({
-      success: deliveredCount > 0 || uniqueSubs.size === 0,
-      deliveredToCount: deliveredCount,
-      failedCount,
-    });
+    return NextResponse.json(result);
   } catch (error) {
     console.error('Error saat mengirim background web push:', error);
     return NextResponse.json({ error: 'Gagal mengirim push' }, { status: 500 });

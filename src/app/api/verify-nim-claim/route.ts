@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient as createAdminClient } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/server';
+import { sendServerWebPush } from '@/lib/push-dispatcher';
 
 function normalizeIdentifier(str: string): string {
   return str.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
@@ -41,10 +42,12 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json();
-    const { identifier, phone, ktmUrl, isNewKtmUpload } = body;
+    const { identifier, name, department, phone, ktmUrl, isNewKtmUpload } = body;
 
     const trimmedNim = normalizeIdentifier(String(identifier || ''));
     const normalizedPhone = normalizePhone(String(phone || ''));
+    const applicantName = String(name || '').trim().slice(0, 80);
+    const applicantDept = String(department || '').trim().slice(0, 80);
 
     if (!trimmedNim || trimmedNim === '-') {
       return NextResponse.json(
@@ -173,8 +176,9 @@ export async function POST(request: Request) {
       );
     }
 
-    // Jangan pernah meloloskan ktm_verified dari hasil OCR kiriman klien; unggahan KTM baru menunggu verifikasi Admin.
+    // Verifikasi otomatis dinonaktifkan: setiap pendaftaran akun baru atau unggahan KTM baru wajib disetujui Admin.
     const autoVerified = Boolean(ownVerified && !isNewKtmUpload);
+    const shouldNotifyAdmin = Boolean(!autoVerified && safeKtmUrl && (isNewKtmUpload || !ownProfile?.ktm_url));
 
     let serverUpdated = false;
     if (admin && safeKtmUrl) {
@@ -204,14 +208,35 @@ export async function POST(request: Request) {
       }
     }
 
+    let adminNotified = false;
+    if (shouldNotifyAdmin) {
+      try {
+        const displayName = applicantName || String(ownProfile?.name || 'Mahasiswa');
+        const deptInfo = applicantDept ? ` (${applicantDept})` : '';
+        const pushRes = await sendServerWebPush({
+          title: 'Permintaan Verifikasi Akun Baru',
+          body: `${displayName} — NIM ${trimmedNim}${deptInfo} mengajukan verifikasi pembuatan akun. Tinjau dan setujui di Panel Admin.`,
+          url: '/admin?tab=VERIFIKASI_KTM',
+          targetRole: 'SUPERADMIN',
+          type: 'ACCOUNT_VERIFICATION_REQUEST',
+          tag: `account_verify_${user.id}_${Date.now()}`,
+        });
+        adminNotified = pushRes.deliveredToCount > 0;
+      } catch (pushErr) {
+        console.warn('Gagal mengirim push notifikasi ke Admin:', pushErr);
+      }
+    }
+
     return NextResponse.json({
       conflict: false,
       allowed: true,
       autoVerified,
+      pendingAdminApproval: !autoVerified,
+      adminNotified,
       serverUpdated,
       message: autoVerified
-        ? `Identitas NIM ${trimmedNim} terverifikasi.`
-        : 'NIM tersedia. Dokumen KTM/SIAKAD akan ditinjau oleh Admin kampus untuk menyelesaikan verifikasi.',
+        ? `Identitas NIM ${trimmedNim} sudah disetujui Admin.`
+        : 'Permintaan verifikasi akun telah dikirim dan menunggu persetujuan Admin kampus.',
     });
   } catch (error) {
     console.error('Error verifying NIM claim:', error);

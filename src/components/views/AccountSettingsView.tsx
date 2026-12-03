@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Suspense, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
   ArrowLeft,
@@ -12,32 +12,24 @@ import {
   GraduationCap,
   Hash,
   KeyRound,
+  Link2,
   Loader2,
   Lock,
   Mail,
   Phone,
-  Scan,
   ShieldAlert,
   ShieldCheck,
+  Unlink,
   UploadCloud,
   UserCheck,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { createClient } from '@/lib/supabase/client';
-import { extractIdentityInBrowser } from '@/lib/client-ocr';
 import { DEFAULT_ACCOUNT_PASSWORD as DEFAULT_PASSWORD } from '@/lib/accounts';
 import { requiresStudentIdentityVerification } from '@/lib/campus';
 import { useFilePreviewUrl } from '@/lib/useFilePreviewUrl';
 import { toWhatsAppNumber } from '@/lib/whatsapp';
 import type { ProfileSetupFormState, UserProfile } from '@/types';
-
-interface OcrExtracted {
-  nama: string;
-  nim: string;
-  jurusan: string;
-  documentType?: 'ktm' | 'siakad' | 'other';
-  rawText?: string;
-}
 
 export default function AccountSettingsView() {
   const { currentUser, authLoading } = useApp();
@@ -91,7 +83,7 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
     isMahasiswa && (searchParams?.get('onboarding') === '1' || !user.profileCompleted);
 
   const supabase = useMemo(() => createClient(), []);
-  const { updateProfile, showToast } = useApp();
+  const { updateProfile, showToast, notifyAccountVerificationSubmitted } = useApp();
 
   const mustReplacePassword = user.mustChangePassword;
   const isIdentityLocked = Boolean(
@@ -104,14 +96,99 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
 
   const [ktmFile, setKtmFile] = useState<File | null>(null);
   const ktmObjectUrl = useFilePreviewUrl(ktmFile);
-  const [scanningDoc, setScanningDoc] = useState(false);
-  const [scanProgress, setScanProgress] = useState<number>(0);
-  const [ocrData, setOcrData] = useState<OcrExtracted | null>(null);
 
   const [wantChangePassword, setWantChangePassword] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [googleLinkState, setGoogleLinkState] = useState<{
+    loading: boolean;
+    isGooglePrimary: boolean;
+    linkedGoogleEmail: string | null;
+    canLink: boolean;
+    canUnlink: boolean;
+  }>({
+    loading: true,
+    isGooglePrimary: false,
+    linkedGoogleEmail: null,
+    canLink: false,
+    canUnlink: false,
+  });
+  const [unlinkingGoogle, setUnlinkingGoogle] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/google-link')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!active || !json?.success) return;
+        setGoogleLinkState({
+          loading: false,
+          isGooglePrimary: Boolean(json.isGooglePrimary),
+          linkedGoogleEmail: json.linkedGoogleEmail ?? null,
+          canLink: Boolean(json.canLink),
+          canUnlink: Boolean(json.canUnlink),
+        });
+      })
+      .catch(() => {
+        if (active) {
+          setGoogleLinkState((prev) => ({ ...prev, loading: false }));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [user.id]);
+
+  useEffect(() => {
+    const linked = searchParams?.get('googleLinked');
+    const linkErr = searchParams?.get('googleLinkError');
+    if (linked === '1') {
+      showToast(
+        'Akun Google Terhubung',
+        'Akun SIAKAD Anda kini dapat langsung masuk menggunakan tombol Masuk dengan Google.',
+        'success'
+      );
+      router.replace('/akun/pengaturan');
+    } else if (linkErr) {
+      const msg =
+        linkErr === 'google_already_used'
+          ? 'Email Google tersebut sudah terhubung dengan akun lain.'
+          : linkErr === 'google_cancelled'
+            ? 'Penautan akun Google dibatalkan.'
+            : 'Gagal menautkan akun Google. Silakan coba lagi.';
+      showToast('Penautan Google Gagal', msg, 'error');
+      router.replace('/akun/pengaturan');
+    }
+  }, [router, searchParams, showToast]);
+
+  const handleUnlinkGoogle = async () => {
+    if (unlinkingGoogle) return;
+    const confirmed = window.confirm(
+      'Putuskan tautan akun Google dari akun SIAKAD ini? Anda tetap dapat masuk menggunakan NIM/ID dan kata sandi.'
+    );
+    if (!confirmed) return;
+
+    setUnlinkingGoogle(true);
+    try {
+      const res = await fetch('/api/auth/google-link', { method: 'DELETE' });
+      const json = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+      if (!res.ok) {
+        showToast('Gagal Memutuskan Tautan', json.error || 'Terjadi kesalahan pada server.', 'error');
+        return;
+      }
+      setGoogleLinkState((prev) => ({
+        ...prev,
+        linkedGoogleEmail: null,
+        canUnlink: false,
+      }));
+      showToast('Tautan Google Diputuskan', json.message || 'Akun Google tidak lagi tertaut.', 'info');
+    } catch {
+      showToast('Gagal Memutuskan Tautan', 'Tidak dapat menghubungi server.', 'error');
+    } finally {
+      setUnlinkingGoogle(false);
+    }
+  };
 
   const [form, setForm] = useState<ProfileSetupFormState>({
     name: user.name || '',
@@ -147,7 +224,7 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
     setAvatarFile(file);
   };
 
-  const handleKtmChange = async (event: ChangeEvent<HTMLInputElement>) => {
+  const handleKtmChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
 
@@ -161,90 +238,11 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
     }
 
     setKtmFile(file);
-    setOcrData(null);
-    setScanProgress(5);
-    setScanningDoc(true);
-
-    try {
-      let extracted: OcrExtracted | null = null;
-      let extractedPhone = '';
-
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
-        const fd = new FormData();
-        fd.append('file', file);
-        const res = await fetch('/api/verify-ktm', {
-          method: 'POST',
-          body: fd,
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        if (res.ok) {
-          const json = await res.json();
-          if (json.success && json.data && !json.needsClientOcr) {
-            extracted = {
-              nama: json.data.nama || '',
-              nim: json.data.nim || '',
-              jurusan: json.data.jurusan || '',
-              documentType: json.data.documentType,
-              rawText: json.data.rawText || '',
-            };
-          }
-        }
-      } catch {
-        // Lanjut ke OCR browser
-      }
-
-      if (!extracted) {
-        const browserResult = await extractIdentityInBrowser(file, (pct) => {
-          setScanProgress(pct);
-        });
-        extracted = {
-          nama: browserResult.nama || '',
-          nim: browserResult.nim || '',
-          jurusan: browserResult.jurusan || '',
-          documentType: browserResult.documentType,
-          rawText: browserResult.rawText || '',
-        };
-        extractedPhone = browserResult.phone || '';
-      }
-
-      if (extracted && (extracted.nim || extracted.nama || extracted.jurusan)) {
-        setOcrData(extracted);
-
-        setForm((prev) => ({
-          ...prev,
-          identifier: !isIdentityLocked && extracted.nim ? extracted.nim : prev.identifier,
-          name: !isIdentityLocked && extracted.nama ? extracted.nama : prev.name,
-          department: extracted.jurusan ? extracted.jurusan : prev.department,
-          phone: !prev.phone && extractedPhone ? extractedPhone : prev.phone,
-        }));
-
-        const docLabel =
-          extracted.documentType === 'siakad' ? 'Screenshot Biodata SIAKAD' : 'Dokumen KTM';
-        showToast(
-          `${docLabel} Terbaca`,
-          'NIM, Nama Lengkap, dan Program Studi telah diisi otomatis. Periksa lalu klik Simpan.',
-          'success'
-        );
-      } else {
-        showToast(
-          'Teks Tidak Terbaca Otomatis',
-          'Silakan isi NIM, Nama Lengkap, dan Prodi secara manual lalu simpan.',
-          'info'
-        );
-      }
-    } catch {
-      showToast(
-        'Pemindaian Dilewati',
-        'Gambar terlalu buram atau waktu habis. Silakan lengkapi biodata secara manual lalu klik simpan.',
-        'info'
-      );
-    } finally {
-      setScanningDoc(false);
-      setScanProgress(0);
-    }
+    showToast(
+      'Berkas Identitas Siap Dikirim',
+      'Lengkapi biodata di bawah sesuai KTM/SIAKAD Anda, lalu klik ajukan untuk ditinjau Admin.',
+      'info'
+    );
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -367,9 +365,12 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
       }
     }
 
-    // 3. Validasi Ketat 1 Akun = 1 Identitas + Evaluasi Auto-Verifikasi di Server
+    // 3. Validasi Ketat 1 Akun = 1 Identitas & Kirim Permintaan Persetujuan + Push Notifikasi ke Admin
     let autoVerified = Boolean(!isMahasiswa || (user.ktmVerified && !ktmFile));
     let serverUpdated = false;
+    const isSubmittingVerificationRequest = Boolean(
+      isMahasiswa && !autoVerified && finalKtmUrl && (ktmFile || !user.ktmUrl)
+    );
     try {
       const nimCheckRes = await fetch('/api/verify-nim-claim', {
         method: 'POST',
@@ -381,9 +382,6 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
           department: form.department.trim(),
           ktmUrl: finalKtmUrl,
           isNewKtmUpload: Boolean(ktmFile),
-          ocrNim: ocrData?.nim || '',
-          ocrName: ocrData?.nama || '',
-          rawOcrText: ocrData?.rawText || '',
         }),
       });
 
@@ -427,10 +425,18 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
     setSubmitting(false);
 
     if (saved) {
+      if (isSubmittingVerificationRequest) {
+        notifyAccountVerificationSubmitted({
+          userId: user.id,
+          name: form.name.trim(),
+          identifier: form.identifier.trim(),
+          department: form.department.trim(),
+        });
+      }
       if (isMahasiswa && !finalVerified) {
         showToast(
-          'Berkas KTM Tersimpan',
-          'Dokumen KTM/SIAKAD Anda telah disimpan dan masuk antrean tinjauan Admin kampus.',
+          'Permintaan Verifikasi Terkirim ke Admin',
+          'Pengajuan akun Anda menunggu persetujuan manual Admin. Notifikasi telah dikirim ke Admin kampus.',
           'info'
         );
       }
@@ -527,10 +533,10 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
             </div>
             <div>
               <h3 className="text-xs font-black text-blue-950 uppercase tracking-wider">
-                Verifikasi Identitas (1 Akun = 1 Identitas)
+                Pendaftaran Akun Memerlukan Persetujuan Admin
               </h3>
               <p className="text-xs text-blue-900 mt-0.5 leading-relaxed">
-                Unggah <strong>foto fisik KTM</strong> atau <strong>screenshot halaman Biodata SIAKAD</strong> Anda. Jika Nama dan NIM terbaca cocok, akun Anda langsung terverifikasi otomatis tanpa menunggu Admin.
+                Unggah <strong>foto fisik KTM</strong> atau <strong>screenshot halaman Biodata SIAKAD</strong> lalu isi biodata sesuai dokumen. Demi keamanan kampus, pembuatan akun ditinjau dan disetujui secara manual oleh Admin.
               </p>
             </div>
           </div>
@@ -544,10 +550,10 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
           </div>
           <div>
             <h3 className="text-xs font-black text-amber-950 uppercase tracking-wider">
-              Menunggu Verifikasi Admin
+              Akun Menunggu Persetujuan Admin
             </h3>
             <p className="text-xs text-amber-900 mt-0.5 leading-relaxed">
-              Dokumen identitas Anda sedang dalam antrean tinjauan Admin. Anda juga bisa mengunggah ulang foto KTM atau screenshot Biodata SIAKAD yang lebih jelas untuk mencoba verifikasi otomatis.
+              Permintaan verifikasi pembuatan akun Anda telah dikirim ke Admin kampus. Anda akan menerima notifikasi setelah Admin menyetujui akun Anda. Anda tetap dapat memperbarui foto KTM/SIAKAD bila berkas sebelumnya kurang jelas.
             </p>
           </div>
         </div>
@@ -627,51 +633,27 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
                     </p>
                   </div>
                 )}
-
-                {scanningDoc && (
-                  <div className="absolute inset-0 bg-slate-900/80 flex flex-col items-center justify-center text-white p-3 text-center">
-                    <Loader2 className="w-6 h-6 animate-spin mb-2" />
-                    <p className="text-xs font-bold">
-                      Membaca Nama, NIM &amp; Prodi... {scanProgress > 0 ? `${scanProgress}%` : ''}
-                    </p>
-                  </div>
-                )}
               </div>
 
               <div className="space-y-2.5">
                 <label className="inline-flex items-center justify-center gap-2 w-full min-h-11 px-4 py-2.5 rounded-xl border border-blue-600 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs font-bold cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-blue-700">
                   <UploadCloud className="w-4 h-4" />
                   <span>
-                    {scanningDoc
-                      ? 'Memindai Dokumen...'
-                      : ktmPreview
-                        ? 'Ganti Foto KTM / SS SIAKAD'
-                        : 'Unggah Foto KTM / SS SIAKAD'}
+                    {ktmPreview
+                      ? 'Ganti Foto KTM / SS SIAKAD'
+                      : 'Unggah Foto KTM / SS SIAKAD'}
                   </span>
                   <input
                     type="file"
                     accept="image/png,image/jpeg,image/webp"
                     onChange={handleKtmChange}
-                    disabled={scanningDoc}
                     className="sr-only"
                   />
                 </label>
 
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Pastikan tulisan <strong>Nama</strong>, <strong>NIM</strong>, dan <strong>Program Studi</strong> terlihat jelas pada foto KTM atau screenshot halaman <code>Biodata Saya</code> di SIAKAD.
+                  Pastikan tulisan <strong>Nama</strong>, <strong>NIM</strong>, dan <strong>Program Studi</strong> terlihat jelas pada foto KTM atau screenshot halaman <code>Biodata Saya</code> di SIAKAD agar Admin dapat memverifikasi dan menyetujui akun Anda.
                 </p>
-
-                {ocrData && (ocrData.nim || ocrData.nama || ocrData.jurusan) && (
-                  <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-xs text-emerald-950 space-y-0.5">
-                    <p className="font-bold flex items-center gap-1.5">
-                      <Scan className="w-3.5 h-3.5 text-emerald-700" />
-                      Terbaca dari {ocrData.documentType === 'siakad' ? 'Biodata SIAKAD' : 'KTM'}:
-                    </p>
-                    {ocrData.nama && <p>Nama: <strong>{ocrData.nama}</strong></p>}
-                    {ocrData.nim && <p>NIM: <strong className="font-mono">{ocrData.nim}</strong></p>}
-                    {ocrData.jurusan && <p>Prodi: <strong>{ocrData.jurusan}</strong></p>}
-                  </div>
-                )}
               </div>
             </div>
           </section>
@@ -919,21 +901,83 @@ function AccountSettingsForm({ user }: { user: UserProfile }) {
               Akun terhubung dengan Google atau kata sandi kampus aktif.
             </p>
           )}
+
+          {/* Tautan Login Google untuk akun SIAKAD / Petugas */}
+          {!googleLinkState.loading && (
+            <div className="pt-3 border-t border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Link2 className="w-4 h-4 text-blue-700" />
+                  <h4 className="text-xs font-extrabold text-slate-900">Login dengan Google</h4>
+                </div>
+                {googleLinkState.linkedGoogleEmail ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-900 bg-emerald-100 px-2.5 py-0.5 rounded-full">
+                    <CheckCircle2 className="w-3 h-3 text-emerald-700" /> Terhubung
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700 bg-slate-100 px-2.5 py-0.5 rounded-full">
+                    Belum Terhubung
+                  </span>
+                )}
+              </div>
+
+              {googleLinkState.linkedGoogleEmail ? (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-slate-900 truncate">
+                      {googleLinkState.linkedGoogleEmail}
+                    </p>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      {googleLinkState.isGooglePrimary
+                        ? 'Akun ini masuk langsung memakai akun Google.'
+                        : 'Akun SIAKAD ini kini bisa masuk lewat tombol Google di halaman Login.'}
+                    </p>
+                  </div>
+                  {googleLinkState.canUnlink && (
+                    <button
+                      type="button"
+                      disabled={unlinkingGoogle}
+                      onClick={() => void handleUnlinkGoogle()}
+                      className="shrink-0 min-h-11 px-3.5 py-2 rounded-xl border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-60 text-rose-800 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition focus-visible:outline-2 focus-visible:outline-rose-700"
+                    >
+                      <Unlink className="w-3.5 h-3.5" />
+                      {unlinkingGoogle ? 'Memutuskan...' : 'Putuskan Tautan'}
+                    </button>
+                  )}
+                </div>
+              ) : googleLinkState.canLink ? (
+                <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 space-y-2.5">
+                  <p className="text-xs text-blue-950 leading-relaxed">
+                    Hubungkan akun Google Anda agar ke depannya bisa langsung masuk ke akun SIAKAD ini dengan 1 klik tanpa mengetik NIM dan kata sandi.
+                  </p>
+                  <a
+                    href="/auth/google?mode=link&next=/akun/pengaturan"
+                    className="min-h-11 w-full sm:w-auto px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center justify-center gap-2 transition shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+                  >
+                    <Link2 className="w-4 h-4" />
+                    Hubungkan Akun Google
+                  </a>
+                </div>
+              ) : null}
+            </div>
+          )}
         </section>
 
         <button
           type="submit"
-          disabled={submitting || scanningDoc}
-          className="w-full min-h-12 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-xs py-3.5 rounded-xl shadow-sm transition flex items-center justify-center gap-2"
+          disabled={submitting}
+          className="w-full min-h-12 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-xs py-3.5 rounded-xl shadow-sm transition flex items-center justify-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
         >
           {submitting ? (
             <>
-              <Loader2 className="w-4 h-4 animate-spin" /> Menyimpan Profil...
+              <Loader2 className="w-4 h-4 animate-spin" /> Mengirim Pengajuan...
             </>
           ) : (
             <>
               <ShieldCheck className="w-4 h-4" />{' '}
-              {isMahasiswa ? 'Simpan & Verifikasi Identitas' : 'Simpan Profil'}
+              {isMahasiswa && !user.ktmVerified
+                ? 'Ajukan Persetujuan Akun ke Admin'
+                : 'Simpan Perubahan Profil'}
             </>
           )}
         </button>

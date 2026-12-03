@@ -73,10 +73,10 @@ export default function RequireAuth({ children, allow, requireVerified = false }
             </div>
             <div className="space-y-1">
               <h2 className="text-sm font-extrabold text-slate-900">
-                Identitas Sedang Ditinjau Admin
+                Akun Menunggu Persetujuan Admin
               </h2>
               <p className="text-xs text-slate-600 leading-relaxed">
-                Berkas KTM atau screenshot Biodata SIAKAD Anda sudah diterima dan sedang diperiksa oleh Admin kampus. Fitur melapor barang akan terbuka otomatis setelah disetujui.
+                Permintaan pembuatan akun beserta berkas KTM atau screenshot Biodata SIAKAD Anda sudah dikirim ke Admin kampus. Fitur melapor dan mengklaim barang akan aktif setelah Admin menyetujui akun Anda.
               </p>
             </div>
           </div>
@@ -84,7 +84,7 @@ export default function RequireAuth({ children, allow, requireVerified = false }
           <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 flex items-start gap-2 text-xs text-amber-900">
             <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <span>
-              Jika ingin verifikasi otomatis tanpa menunggu, Anda dapat mengunggah ulang foto KTM atau screenshot Biodata SIAKAD yang tulisannya lebih jelas.
+              Semua pendaftaran akun diverifikasi secara manual oleh Admin demi keamanan civitas kampus. Anda akan menerima notifikasi begitu akun disetujui.
             </span>
           </div>
 

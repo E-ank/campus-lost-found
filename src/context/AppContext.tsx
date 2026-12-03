@@ -144,6 +144,17 @@ interface AppContextValue {
   toast: ToastMessage | null;
   showToast: (title: string, message: string, type?: ToastType) => void;
   dismissToast: () => void;
+  notifyAccountVerificationSubmitted: (payload: {
+    userId: string;
+    name: string;
+    identifier: string;
+    department?: string;
+  }) => void;
+  notifyAccountVerificationDecided: (payload: {
+    userId: string;
+    approved: boolean;
+    rejected?: boolean;
+  }) => void;
 
   // Aksi bisnis
   reportItem: (form: UploadFormState) => Promise<string | null>;
@@ -252,6 +263,36 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const notifyAccountVerificationSubmitted = useCallback(
+    (payload: { userId: string; name: string; identifier: string; department?: string }) => {
+      try {
+        void realtimeChannelRef.current?.send({
+          type: 'broadcast',
+          event: 'ACCOUNT_VERIFICATION_REQUEST',
+          payload: { ...payload, timestamp: Date.now() },
+        });
+      } catch {
+        // Socket mungkin belum siap
+      }
+    },
+    []
+  );
+
+  const notifyAccountVerificationDecided = useCallback(
+    (payload: { userId: string; approved: boolean; rejected?: boolean }) => {
+      try {
+        void realtimeChannelRef.current?.send({
+          type: 'broadcast',
+          event: 'ACCOUNT_VERIFICATION_DECIDED',
+          payload: { ...payload, timestamp: Date.now() },
+        });
+      } catch {
+        // Socket mungkin belum siap
+      }
+    },
+    []
+  );
+
   const refreshData = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
     try {
@@ -294,10 +335,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
               const prev = prevClaims.find((pc) => pc.id === nc.id);
               if (prev && prev.status !== nc.status) {
                 if (nc.status === 'APPROVED') {
+                  const isAtFinder = nc.storageType === 'FINDER';
                   void dispatchPushNotification({
                     id: `claim_approved_${nc.id}`,
                     title: 'Klaim Disetujui!',
-                    body: `Klaim Anda untuk barang "${nc.itemTitle}" telah disetujui. QR Code dan kode tiket pengambilan Anda sudah terbit.`,
+                    body: isAtFinder
+                      ? `Klaim Anda untuk barang "${nc.itemTitle}" telah disetujui. Hubungi penemu lewat nomor WhatsApp yang kini terbuka.`
+                      : `Klaim Anda untuk barang "${nc.itemTitle}" telah disetujui. QR Code dan kode tiket pengambilan Anda sudah terbit.`,
                     url: '/klaim',
                     type: 'CLAIM_DECIDED',
                     skipSystemPopup: true,
@@ -566,7 +610,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       'Notification' in window &&
       Notification.permission === 'granted'
     ) {
-      void registerPushSubscription();
+      void registerPushSubscription(currentUserId, currentUserRole);
     }
   }, [currentUserId, currentUserRole]);
 
@@ -589,6 +633,57 @@ export function AppProvider({ children }: { children: ReactNode }) {
     channel
       .on('broadcast', { event: 'REFRESH_AND_NOTIFY' }, () => {
         void refreshData();
+      })
+      .on('broadcast', { event: 'ACCOUNT_VERIFICATION_REQUEST' }, ({ payload }) => {
+        const user = currentUserRef.current;
+        if (!user || user.role !== 'SUPERADMIN') return;
+        const data = (payload ?? {}) as {
+          userId?: string;
+          name?: string;
+          identifier?: string;
+          department?: string;
+          timestamp?: number;
+        };
+        const deptInfo = data.department ? ` (${data.department})` : '';
+        void dispatchPushNotification({
+          id: `account_verify_${data.userId || 'new'}_${data.timestamp || Date.now()}`,
+          title: 'Permintaan Verifikasi Akun Baru',
+          body: `${data.name || 'Mahasiswa'} — NIM ${data.identifier || '-'}${deptInfo} mengajukan verifikasi pembuatan akun.`,
+          url: '/admin?tab=VERIFIKASI_KTM',
+          type: 'ACCOUNT_VERIFICATION_REQUEST',
+        });
+        window.dispatchEvent(new Event('app_accounts_refresh'));
+      })
+      .on('broadcast', { event: 'ACCOUNT_VERIFICATION_DECIDED' }, ({ payload }) => {
+        const user = currentUserRef.current;
+        const data = (payload ?? {}) as {
+          userId?: string;
+          approved?: boolean;
+          rejected?: boolean;
+          timestamp?: number;
+        };
+        if (user?.role === 'SUPERADMIN') {
+          window.dispatchEvent(new Event('app_accounts_refresh'));
+          return;
+        }
+        if (user && data.userId === user.id) {
+          void dispatchPushNotification({
+            id: `account_decided_${data.userId}_${data.timestamp || Date.now()}`,
+            title: data.approved
+              ? 'Akun Anda Disetujui Admin'
+              : data.rejected
+                ? 'Pengajuan Verifikasi Akun Ditolak'
+                : 'Status Verifikasi Akun Diperbarui',
+            body: data.approved
+              ? 'Akun Anda telah disetujui oleh Admin kampus. Kini Anda dapat melapor dan mengklaim barang.'
+              : data.rejected
+                ? 'Berkas KTM/SIAKAD Anda belum dapat disetujui. Silakan unggah ulang foto yang jelas.'
+                : 'Status verifikasi akun Anda dikembalikan ke antrean tinjauan Admin.',
+            url: data.approved ? '/' : '/akun/pengaturan',
+            type: 'ACCOUNT_VERIFICATION_DECIDED',
+          });
+          window.dispatchEvent(new Event('app_profile_refresh'));
+        }
       })
       .on(
         'postgres_changes',
@@ -910,6 +1005,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     if (profile) setCurrentUser(profile);
   }, [supabase, fetchProfile, showToast]);
+
+  useEffect(() => {
+    const handleProfileRefresh = () => {
+      void refreshProfile();
+    };
+    window.addEventListener('app_profile_refresh', handleProfileRefresh);
+    return () => window.removeEventListener('app_profile_refresh', handleProfileRefresh);
+  }, [refreshProfile]);
 
   const updateProfile = useCallback(
     async (input: {
@@ -1451,11 +1554,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       broadcastSync();
 
       if (decision === 'APPROVED') {
+        const isAtFinder = targetClaim.storageType === 'FINDER';
         sendBackgroundWebPush({
           title: 'Klaim Disetujui!',
-          body: `Klaim Anda untuk barang "${targetClaim.itemTitle}" telah disetujui. QR Code dan kode tiket pengambilan Anda sudah terbit.`,
+          body: isAtFinder
+            ? `Klaim Anda untuk barang "${targetClaim.itemTitle}" telah disetujui. Hubungi penemu lewat nomor WhatsApp yang kini terbuka.`
+            : `Klaim Anda untuk barang "${targetClaim.itemTitle}" telah disetujui. QR Code dan kode tiket pengambilan Anda sudah terbit.`,
           url: '/klaim',
           targetUserId: targetClaim.claimantUserId,
+          tag: `claim_approved_${claimId}`,
+          type: 'CLAIM_DECIDED',
         });
       } else if (decision === 'REJECTED') {
         sendBackgroundWebPush({
@@ -1463,13 +1571,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
           body: `Klaim Anda untuk barang "${targetClaim.itemTitle}" tidak disetujui oleh petugas.`,
           url: '/klaim',
           targetUserId: targetClaim.claimantUserId,
+          tag: `claim_rejected_${claimId}`,
+          type: 'CLAIM_DECIDED',
         });
       }
 
       if (decision === 'APPROVED') {
         showToast(
           'Klaim Disetujui!',
-          `Kode Tiket ${generatedTicket} / Kontak terkait telah dibuka.`
+          targetClaim.storageType === 'FINDER'
+            ? 'Nomor WhatsApp penemu telah dibuka untuk pengklaim.'
+            : `Kode Tiket ${generatedTicket} telah diterbitkan untuk pengklaim.`
         );
       } else {
         showToast(
@@ -1743,9 +1855,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       sendBackgroundWebPush({
         title: 'Serah Terima Selesai',
-        body: `Barang "${matchedClaim.itemTitle}" telah resmi diserahkan melalui Pos Satpam.`,
+        body: `Barang "${matchedClaim.itemTitle}" telah resmi diserahkan kepada Anda.`,
         url: '/klaim',
         targetUserId: isLostItem && matchedItem ? matchedItem.reporterUserId : matchedClaim.claimantUserId,
+        tag: `claim_done_${matchedClaim.id}`,
+        type: 'HANDOVER_COMPLETED',
       });
 
       showToast(
@@ -1868,9 +1982,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       sendBackgroundWebPush({
         title: 'Serah Terima Selesai',
-        body: `Barang "${item.title}" telah selesai diserahterimakan.`,
+        body: `Barang "${item.title}" telah resmi diserahkan kepada Anda.`,
         url: '/klaim',
         targetUserId: claim.claimantUserId,
+        tag: `claim_done_${claim.id}`,
+        type: 'HANDOVER_COMPLETED',
       });
 
       showToast(
@@ -1938,6 +2054,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toast,
       showToast,
       dismissToast,
+      notifyAccountVerificationSubmitted,
+      notifyAccountVerificationDecided,
       reportItem,
       updateReport,
       deleteReport,
@@ -1988,6 +2106,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toast,
       showToast,
       dismissToast,
+      notifyAccountVerificationSubmitted,
+      notifyAccountVerificationDecided,
       reportItem,
       updateReport,
       deleteReport,
